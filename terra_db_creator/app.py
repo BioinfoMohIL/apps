@@ -1,5 +1,5 @@
 """
-Terra DB Creator — Streamlit app
+Create Seq Data Table — Streamlit app
 
 Reimplements the logic of app_create_seq_data_bs.ps1 + create_seq_data_table.py.
 
@@ -19,7 +19,7 @@ import streamlit as st
 # Config & constants (carried over as-is from create_seq_data_table.py)
 # --------------------------------------------------------------------------
 
-st.set_page_config(page_title="Terra DB Creator", page_icon="🧬", layout="wide")
+st.set_page_config(page_title="Create Seq Data Table", page_icon="🧬", layout="wide")
 
 SPECIES = {
     "SH": "Salmonella",
@@ -31,7 +31,6 @@ SPECIES = {
     "VIB": "Vibrio",
     "V": "Vibrio",
     "EC": "Escherichia coli",
-    "FEC": "Escherichia coli",
     "F-EC": "Escherichia coli",
     "SA": "Staphylococcus aureus",
     "BP": "Bordetella pertussis",
@@ -46,7 +45,6 @@ SPECIES = {
 }
 SPECIES_KEYS_SORTED = sorted(SPECIES.keys(), key=len, reverse=True)
 
-DB_NAME_OPTIONS = ["tmp_id", "seq_data_id", "custom_id"]
 FACILITY_OPTIONS = ["MOH-JLM", "GGA", "Tel-Aviv", "Guivat-Ram"]
 PLATFORM_OPTIONS = ["NextSeq_2000", "MiSeq"]
 
@@ -152,6 +150,7 @@ code, pre, .stCode, [data-testid="stMetricValue"] {
 }
 
 section[data-testid="stSidebar"] {
+    background: #ffffff;
     border-right: 1px solid var(--seq-border);
 }
 section[data-testid="stSidebar"] h2 {
@@ -163,14 +162,35 @@ section[data-testid="stSidebar"] h2 {
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 
+def normalize_db_name(name: str) -> str:
+    """'tmp' -> 'tmp_id' ; 'tmp_id' -> 'tmp_id' ; empty -> 'tmp_id'."""
+    name = (name or "").strip() or "tmp"
+    return name if name.endswith("_id") else f"{name}_id"
+
+
 def fetch_specie_name(sample_id: str) -> str:
-    """Same matching logic as fetch_specie_name() in the original script."""
-    parts = sample_id.split("_")
-    for part in parts:
-        for key in SPECIES_KEYS_SORTED:
-            if part.startswith(key):
-                return SPECIES[key]
-    return "Unknown"
+    """
+    Find the species from a known prefix located in ANY underscore-separated
+    part of the sample name (e.g. HGT234_rerurn_SA123 -> Staphylococcus aureus).
+    Longest prefixes first (F-EC before EC, VIB before V).
+    Strong match (prefix followed by a digit or '-') is tried before a weak
+    match (plain startswith). Returns "" if nothing is found - never raises.
+    """
+    try:
+        parts = [p for p in str(sample_id).strip().split("_") if p]
+        for strong in (True, False):
+            for part in parts:
+                up = part.upper()
+                for key in SPECIES_KEYS_SORTED:
+                    if not up.startswith(key):
+                        continue
+                    rest = up[len(key):]
+                    if strong and not (rest[:1].isdigit() or rest[:1] == "-"):
+                        continue
+                    return SPECIES[key]
+    except Exception:
+        pass
+    return ""
 
 
 def generate_columns(db_name: str):
@@ -224,8 +244,8 @@ def parse_samplesheet(raw_text: str):
         if not sample:
             continue
         specie_name = fetch_specie_name(sample)
-        if specie_name == "Unknown":
-            warnings.append(f"Unrecognized species for sample '{sample}' (prefix not mapped)")
+        if not specie_name:
+            warnings.append(f"Species left empty for sample '{sample}' (no known prefix found)")
         rows.append(
             {
                 "sample": sample,
@@ -265,8 +285,9 @@ def build_output_df(rows, db_name, facility, platform, sending_date, run_date):
 st.markdown(
     """
     <div class="seq-hero">
-        <h1>🧬 Terra DB Creator</h1>
-        <p>Turns an Illumina SampleSheet into a <code>database</code> entity table ready to import into Terra —
+        <h1>🧬 Create Seq Data Table</h1>
+        <p>Turns an Illumina SampleSheet into a <code>seq_data</code> entity table ready to import into Terra —
+        the web equivalent of <code>app_create_seq_data_bs.ps1</code> → <code>create_seq_data_table.py</code>.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -275,11 +296,13 @@ st.markdown(
 with st.sidebar:
     st.header("Parameters")
 
-    db_name_choice = st.selectbox("Database name", DB_NAME_OPTIONS, index=0)
-    if db_name_choice == "custom_id":
-        db_name = st.text_input("Custom entity column name", value="custom_id")
-    else:
-        db_name = db_name_choice
+    table_name = st.text_input(
+        "Table name",
+        value="tmp",
+        help='Terra entity column will be "entity:<name>_id" (e.g. tmp -> entity:tmp_id).',
+    )
+    db_name = normalize_db_name(table_name)
+    st.caption(f"Entity column: `entity:{db_name}`")
 
     facility_choice = st.selectbox("WGS facility", FACILITY_OPTIONS + ["Other..."], index=0)
     if facility_choice == "Other...":
@@ -324,7 +347,7 @@ if uploaded_file is not None:
     c1, c2, c3 = st.columns(3)
     c1.metric("Samples", len(df))
     c2.metric("Project(s) (run_name)", df["run_name"].nunique())
-    c3.metric("Unrecognized species", sum(1 for r in rows if r["species"] == "Unknown"))
+    c3.metric("Empty species", sum(1 for r in rows if not r["species"]))
 
     if warnings:
         with st.expander(f"⚠️ {len(warnings)} warning(s)", expanded=False):
