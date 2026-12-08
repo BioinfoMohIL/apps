@@ -11,9 +11,13 @@ Sample_ID / ProjectName) and produces the TSV table ready to import as a
 import csv
 import datetime as dt
 import io
+import os
+import re
+import tempfile
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 # --------------------------------------------------------------------------
 # Config & constants (carried over as-is from create_seq_data_table.py)
@@ -45,8 +49,8 @@ SPECIES = {
 }
 SPECIES_KEYS_SORTED = sorted(SPECIES.keys(), key=len, reverse=True)
 
-FACILITY_OPTIONS = ["MOH-JLM", "GGA", "Tel-Aviv", "Guivat-Ram"]
-PLATFORM_OPTIONS = ["NextSeq_2000", "MiSeq"]
+FACILITY_OPTIONS = ["MOH-JLM", "GGA", "Plasmidsaurus", "Tel-Aviv", "Guivat-Ram"]
+PLATFORM_OPTIONS = ["NextSeq_2000", "NovaSeq", "MiSeq"]
 
 # --------------------------------------------------------------------------
 # Styling — genomics-inspired teal/navy theme
@@ -162,22 +166,26 @@ section[data-testid="stSidebar"] h2 {
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 
+# --------------------------------------------------------------------------
+# Species / FASTQ helpers (same logic as the standalone tkinter script)
+# --------------------------------------------------------------------------
+
 def normalize_db_name(name: str) -> str:
     """'tmp' -> 'tmp_id' ; 'tmp_id' -> 'tmp_id' ; empty -> 'tmp_id'."""
     name = (name or "").strip() or "tmp"
     return name if name.endswith("_id") else f"{name}_id"
 
 
-def fetch_specie_name(sample_id: str) -> str:
+def find_species_part(name: str):
     """
-    Find the species from a known prefix located in ANY underscore-separated
-    part of the sample name (e.g. HGT234_rerurn_SA123 -> Staphylococcus aureus).
-    Longest prefixes first (F-EC before EC, VIB before V).
-    Strong match (prefix followed by a digit or '-') is tried before a weak
-    match (plain startswith). Returns "" if nothing is found - never raises.
+    Look for a known species prefix in ANY underscore-separated part of the
+    name (HGT234_rerurn_SA123 -> ("SA123", "Staphylococcus aureus")).
+    Longest prefixes first (F-EC before EC, VIB before V). A strong match
+    (prefix followed by a digit or '-') is tried before a weak one (plain
+    startswith). Never raises. Returns ("", "") when nothing is found.
     """
     try:
-        parts = [p for p in str(sample_id).strip().split("_") if p]
+        parts = [p for p in str(name).strip().split("_") if p]
         for strong in (True, False):
             for part in parts:
                 up = part.upper()
@@ -187,11 +195,55 @@ def fetch_specie_name(sample_id: str) -> str:
                     rest = up[len(key):]
                     if strong and not (rest[:1].isdigit() or rest[:1] == "-"):
                         continue
-                    return SPECIES[key]
+                    return part, SPECIES[key]
     except Exception:
         pass
-    return ""
+    return "", ""
 
+
+def fetch_specie_name(sample_id: str) -> str:
+    """Species for a sample name, "" if unknown (never raises)."""
+    return find_species_part(sample_id)[1]
+
+
+FASTQ_RE = re.compile(r"^(.+?)_R([12])(?:_001)?\.f(?:ast)?q\.gz$", re.IGNORECASE)
+FASTQ_TOKEN_RE = re.compile(r"[^\s\"'<>|,;]+\.f(?:ast)?q\.gz", re.IGNORECASE)
+
+
+def parse_fastq_filename(filename: str):
+    """(sample_name, read_number, species) or None if not an R1/R2 FASTQ."""
+    match = FASTQ_RE.match(os.path.basename(filename))
+    if not match:
+        return None
+    prefix, read_number = match.group(1), int(match.group(2))
+    part, species = find_species_part(prefix)
+    return (part or prefix), read_number, species
+
+
+def names_from_text(text: str):
+    """Extract FASTQ file names from pasted text (names, paths, ls output...)."""
+    return [
+        {"name": re.split(r"[\\/]", token)[-1], "size": None}
+        for token in FASTQ_TOKEN_RE.findall(text or "")
+    ]
+
+
+def merge_files(*lists):
+    """Merge file lists by name, keeping a known size when there is one."""
+    merged = {}
+    for lst in lists:
+        for f in lst or []:
+            name = (f or {}).get("name")
+            if not name:
+                continue
+            if name not in merged or (merged[name]["size"] is None and f.get("size") is not None):
+                merged[name] = {"name": name, "size": f.get("size")}
+    return list(merged.values())
+
+
+# --------------------------------------------------------------------------
+# BaseSpace (SampleSheet) flow
+# --------------------------------------------------------------------------
 
 def generate_columns(db_name: str):
     return [
@@ -279,15 +331,190 @@ def build_output_df(rows, db_name, facility, platform, sending_date, run_date):
 
 
 # --------------------------------------------------------------------------
+# Local directory (FASTQ file names) flow
+# --------------------------------------------------------------------------
+
+def build_local_df(files, run_name, db_name, facility, platform, sending_date, run_date):
+    """
+    One row per sample from FASTQ file names (+ sizes when known).
+    Never stops on a per-sample problem: whatever can't be determined
+    (species, missing R1/R2, size) is left empty and a warning is returned.
+    Returns (df, warnings, n_incomplete_pairs, n_empty_species).
+    """
+    warnings = []
+    samples = {}
+
+    for f in files:
+        parsed = parse_fastq_filename(f["name"])
+        if parsed is None:
+            warnings.append(f"Skipped (not an R1/R2 FASTQ): {f['name']}")
+            continue
+        sample, read_number, species = parsed
+        entry = samples.setdefault(sample, {"species": species, "reads": {}})
+        key = f"R{read_number}"
+        if key in entry["reads"]:
+            warnings.append(f"Duplicate {key} for sample {sample}, kept the first: {f['name']} ignored")
+            continue
+        entry["reads"][key] = f
+
+    columns = [
+        f"entity:{db_name}",
+        "species",
+        "read1",
+        "read1_file_size_mb",
+        "read2",
+        "read2_file_size_mb",
+        "bs_samplename",
+        "run_name",
+        "wgs_facility",
+        "platform",
+        "wgs_sending_date",
+        "run_date",
+    ]
+
+    def read_info(f):
+        if not f:
+            return "", ""
+        size = f.get("size")
+        return f["name"], (round(size / 1_000_000, 2) if size is not None else "")
+
+    rows = []
+    incomplete = 0
+    empty_species = 0
+
+    for sample in sorted(samples):
+        entry = samples[sample]
+        reads = entry["reads"]
+        for key in ("R1", "R2"):
+            if key not in reads:
+                warnings.append(f"Missing {key} for sample: {sample}")
+        if len(reads) < 2:
+            incomplete += 1
+        if not entry["species"]:
+            empty_species += 1
+            warnings.append(f"Species left empty for sample: {sample}")
+
+        read1, read1_size = read_info(reads.get("R1"))
+        read2, read2_size = read_info(reads.get("R2"))
+        rows.append(
+            [
+                sample,
+                entry["species"],
+                read1,
+                read1_size,
+                read2,
+                read2_size,
+                sample,
+                run_name,
+                facility,
+                platform,
+                sending_date,
+                run_date,
+            ]
+        )
+
+    return pd.DataFrame(rows, columns=columns), warnings, incomplete, empty_species
+
+
+# Tiny browser-side file picker: reads ONLY file names and sizes (nothing is
+# uploaded) and hands them back to Streamlit. Written to a temp folder at
+# start-up so the app stays a single file.
+PICKER_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; font-family: 'Space Grotesk', system-ui, -apple-system, sans-serif; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 2px; }
+  button { background: linear-gradient(135deg, #0d9488, #0f766e); color: #fff; border: 0;
+           border-radius: 8px; padding: 0.55rem 1rem; font-weight: 600; font-size: 14px; cursor: pointer; }
+  button.secondary { background: #fff; color: #0f766e; border: 1px solid #0d9488; }
+  button:hover { filter: brightness(1.08); }
+  #info { color: #4b6b66; font-size: 13px; }
+</style></head><body>
+<div class="row">
+  <button id="pick">Select FASTQ files</button>
+  <button id="folder" class="secondary">Select a folder</button>
+  <span id="info">Nothing is uploaded - only file names and sizes are read.</span>
+</div>
+<input id="f1" type="file" multiple accept=".gz,.fastq,.fq" hidden>
+<input id="f2" type="file" webkitdirectory multiple hidden>
+<script>
+  function send(type, extra) {
+    window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, extra), "*");
+  }
+  function setHeight() { send("streamlit:setFrameHeight", {height: document.body.scrollHeight + 6}); }
+  var info = document.getElementById("info");
+  function handle(ev) {
+    var all = Array.from(ev.target.files || []);
+    var files = all.filter(function (f) { return /\\.f(ast)?q\\.gz$/i.test(f.name); })
+                   .map(function (f) { return {name: f.name, size: f.size}; });
+    var ignored = all.length - files.length;
+    info.textContent = files.length + " FASTQ file(s) selected" +
+      (ignored > 0 ? " (" + ignored + " other file(s) ignored)" : "") + " - nothing was uploaded.";
+    send("streamlit:setComponentValue", {value: files, dataType: "json"});
+    setHeight();
+  }
+  document.getElementById("pick").onclick = function () { document.getElementById("f1").click(); };
+  document.getElementById("folder").onclick = function () { document.getElementById("f2").click(); };
+  document.getElementById("f1").addEventListener("change", handle);
+  document.getElementById("f2").addEventListener("change", handle);
+  send("streamlit:componentReady", {apiVersion: 1});
+  setHeight();
+</script></body></html>
+"""
+
+
+@st.cache_resource
+def get_picker():
+    comp_dir = os.path.join(tempfile.gettempdir(), "seq_table_local_picker")
+    os.makedirs(comp_dir, exist_ok=True)
+    with open(os.path.join(comp_dir, "index.html"), "w", encoding="utf-8") as fh:
+        fh.write(PICKER_HTML)
+    return components.declare_component("local_fastq_picker", path=comp_dir)
+
+
+# --------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------
+
+def step(label: str):
+    st.markdown(f'<div class="seq-step">{label}</div>', unsafe_allow_html=True)
+
+
+def render_result(df, warnings, metrics, file_prefix, kind):
+    """Metrics + table + download button, shared by both flows."""
+    step("Step 3 · Result")
+    cols = st.columns(len(metrics))
+    for col, (label, value) in zip(cols, metrics):
+        col.metric(label, value)
+
+    if warnings:
+        with st.expander(f"⚠️ {len(warnings)} warning(s)", expanded=False):
+            for w in warnings:
+                st.write("- " + w)
+
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    safe_prefix = re.sub(r"[^\w.-]+", "_", file_prefix or "").strip("_") or "run"
+    timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_filename = f"{safe_prefix}_{kind}_transfer__{timestamp}.tsv"
+
+    tsv_buffer = io.StringIO()
+    df.to_csv(tsv_buffer, sep="\t", index=False)
+
+    step("Step 4 · Download")
+    st.download_button(
+        label=f"⬇️  Download {output_filename}",
+        data=tsv_buffer.getvalue(),
+        file_name=output_filename,
+        mime="text/tab-separated-values",
+    )
+
 
 st.markdown(
     """
     <div class="seq-hero">
         <h1>🧬 Create Seq Data Table</h1>
-        <p>Turns an Illumina SampleSheet into a <code>seq_data</code> entity table ready to import into Terra —
-        the web equivalent of <code>app_create_seq_data_bs.ps1</code> → <code>create_seq_data_table.py</code>.</p>
+        <p>Builds a <code>seq_data</code> entity table ready to import into Terra, either from a
+        BaseSpace Illumina SampleSheet or from FASTQ files in a local directory.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -319,60 +546,87 @@ with st.sidebar:
     sending_date = st.date_input("Sending date", value=dt.date.today())
     run_date = st.date_input("Run date", value=dt.date.today())
 
-st.markdown('<div class="seq-step">Step 1 · Upload</div>', unsafe_allow_html=True)
-uploaded_file = st.file_uploader(
-    "Illumina SampleSheet (.csv) — must contain a [Cloud_Data] section",
-    type=["csv"],
+sending_date_str = sending_date.strftime("%Y-%m-%d")
+run_date_str = run_date.strftime("%Y-%m-%d")
+
+step("Step 1 · Reads source")
+source = st.radio(
+    "Where are the reads?",
+    ["BaseSpace", "Local directory"],
+    horizontal=True,
+    label_visibility="collapsed",
 )
 
-if uploaded_file is not None:
-    raw_text = uploaded_file.read().decode("utf-8", errors="replace")
-
-    try:
-        rows, warnings = parse_samplesheet(raw_text)
-    except ValueError as e:
-        st.error(str(e))
-        st.stop()
-
-    df = build_output_df(
-        rows,
-        db_name=db_name,
-        facility=facility,
-        platform=platform,
-        sending_date=sending_date.strftime("%Y-%m-%d"),
-        run_date=run_date.strftime("%Y-%m-%d"),
+if source == "BaseSpace":
+    step("Step 2 · Upload SampleSheet")
+    uploaded_file = st.file_uploader(
+        "Illumina SampleSheet (.csv) — must contain a [Cloud_Data] section",
+        type=["csv"],
     )
 
-    st.markdown('<div class="seq-step">Step 2 · Result</div>', unsafe_allow_html=True)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Samples", len(df))
-    c2.metric("Project(s) (run_name)", df["run_name"].nunique())
-    c3.metric("Empty species", sum(1 for r in rows if not r["species"]))
+    if uploaded_file is None:
+        st.info("Upload a SampleSheet to generate the table.")
+    else:
+        raw_text = uploaded_file.read().decode("utf-8", errors="replace")
+        try:
+            rows, warnings = parse_samplesheet(raw_text)
+        except ValueError as e:
+            st.error(str(e))
+            st.stop()
 
-    if warnings:
-        with st.expander(f"⚠️ {len(warnings)} warning(s)", expanded=False):
-            for w in warnings:
-                st.write("- " + w)
+        df = build_output_df(rows, db_name, facility, platform, sending_date_str, run_date_str)
+        project_name = df["run_name"].iloc[-1] if not df.empty else "output"
+        render_result(
+            df,
+            warnings,
+            [
+                ("Samples", len(df)),
+                ("Project(s) (run_name)", df["run_name"].nunique()),
+                ("Empty species", sum(1 for r in rows if not r["species"])),
+            ],
+            file_prefix=project_name,
+            kind="bs",
+        )
 
-    st.dataframe(df, use_container_width=True, hide_index=True)
-
-    # File name: {project_name}_bs_transfer__{timestamp}.tsv, same convention as the original script
-    project_name = df["run_name"].iloc[-1] if not df.empty else "output"
-    timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_filename = f"{project_name}_bs_transfer__{timestamp}.tsv"
-
-    tsv_buffer = io.StringIO()
-    df.to_csv(tsv_buffer, sep="\t", index=False)
-
-    st.markdown('<div class="seq-step">Step 3 · Download</div>', unsafe_allow_html=True)
-    st.download_button(
-        label=f"⬇️  Download {output_filename}",
-        data=tsv_buffer.getvalue(),
-        file_name=output_filename,
-        mime="text/tab-separated-values",
-    )
 else:
-    st.info("Upload a SampleSheet to generate the table.")
+    step("Step 2 · Select FASTQ files")
+    st.caption("Nothing is uploaded: only the file names and sizes are read, right in your browser.")
+
+    run_name = st.text_input("Run name", value="", placeholder="e.g. N_029")
+
+    picked = get_picker()(key="local_files", default=[])
+
+    with st.expander("…or paste file names / paths instead"):
+        pasted = st.text_area(
+            "One per line (full paths, `ls` output… anything containing the .fastq.gz names)",
+            height=140,
+            placeholder="HGT234_rerurn_SA123_R1.fastq.gz\nHGT234_rerurn_SA123_R2.fastq.gz",
+        )
+
+    files = merge_files(picked if isinstance(picked, list) else [], names_from_text(pasted))
+
+    if not files:
+        st.info("Select your FASTQ files (or paste their names) to generate the table.")
+    else:
+        if not run_name.strip():
+            st.warning("Run name is empty: the run_name column will be left empty.")
+        df, warnings, incomplete, empty_species = build_local_df(
+            files, run_name.strip(), db_name, facility, platform, sending_date_str, run_date_str
+        )
+        if df.empty:
+            st.error("No R1/R2 FASTQ file found among the selected files.")
+        else:
+            render_result(
+                df,
+                warnings,
+                [
+                    ("Samples", len(df)),
+                    ("Incomplete pairs", incomplete),
+                    ("Empty species", empty_species),
+                ],
+                file_prefix=run_name.strip(),
+                kind="local",
+            )
 
 with st.expander("ℹ️ Species mapping (recognized prefixes)"):
     st.table(
