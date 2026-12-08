@@ -421,7 +421,7 @@ def build_local_df(files, run_name, db_name, facility, platform, sending_date, r
 # start-up so the app stays a single file.
 PICKER_HTML = """<!doctype html>
 <html><head><meta charset="utf-8"><style>
-  body { margin: 0; font-family: 'Space Grotesk', system-ui, -apple-system, sans-serif; }
+  body { margin: 0; padding: 4px; font-family: 'Space Grotesk', system-ui, -apple-system, sans-serif; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 2px; }
   button { background: linear-gradient(135deg, #0d9488, #0f766e); color: #fff; border: 0;
            border-radius: 8px; padding: 0.55rem 1rem; font-weight: 600; font-size: 14px; cursor: pointer; }
@@ -429,7 +429,7 @@ PICKER_HTML = """<!doctype html>
   button:hover { filter: brightness(1.08); }
   #info { color: #4b6b66; font-size: 13px; }
 </style></head><body>
-<div class="row">
+<div id="wrap" class="row">
   <button id="pick">Select FASTQ files</button>
   <button id="folder" class="secondary">Select a folder</button>
   <span id="info">Nothing is uploaded - only file names and sizes are read.</span>
@@ -440,7 +440,12 @@ PICKER_HTML = """<!doctype html>
   function send(type, extra) {
     window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, extra), "*");
   }
-  function setHeight() { send("streamlit:setFrameHeight", {height: document.body.scrollHeight + 6}); }
+  // Measure the container itself (document.scrollHeight is 0 in a fresh, empty iframe),
+  // and keep the frame height in sync when the layout changes.
+  function setHeight() {
+    var h = Math.ceil(document.getElementById("wrap").getBoundingClientRect().height) + 14;
+    send("streamlit:setFrameHeight", {height: Math.max(h, 56)});
+  }
   var info = document.getElementById("info");
   function handle(ev) {
     var all = Array.from(ev.target.files || []);
@@ -458,6 +463,14 @@ PICKER_HTML = """<!doctype html>
   document.getElementById("f2").addEventListener("change", handle);
   send("streamlit:componentReady", {apiVersion: 1});
   setHeight();
+  window.addEventListener("resize", setHeight);
+  if (window.ResizeObserver) { new ResizeObserver(setHeight).observe(document.getElementById("wrap")); }
+  if (document.fonts && document.fonts.ready) { document.fonts.ready.then(setHeight); }
+  window.addEventListener("message", function (e) {
+    if (e.data && e.data.type === "streamlit:render") { setHeight(); }
+  });
+  setTimeout(setHeight, 150);
+  setTimeout(setHeight, 600);
 </script></body></html>
 """
 
